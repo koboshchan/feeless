@@ -218,18 +218,39 @@ function formatCountdown(sec) {
   return `${h}:${m}:${s}`;
 }
 
+function posMarket(pos) {
+  return MARKET_BY_COIN.get(pos.coin) || MARKET_BY_SYM.get(pos.sym) || null;
+}
 function posNotional(pos) {
-  const m = getMarket(pos.sym);
-  return pos.size * (m.px || pos.entry);
+  const m = posMarket(pos);
+  if (pos.posValSnap != null && pos.posValSnap > 0) {
+    if (!m || !m.px || !pos.midPxSnap) return pos.posValSnap;
+    return Math.max(0, pos.posValSnap + (m.px - pos.midPxSnap) * pos.size);
+  }
+  return pos.size * ((m && m.px) || pos.entry);
 }
 function posPnl(pos) {
-  const m = getMarket(pos.sym);
-  if (!m.px) return pos.uPnlSnap || 0;
+  const m = posMarket(pos);
+  if (pos.uPnlSnap != null) {
+    if (!m || !m.px || !pos.midPxSnap) return pos.uPnlSnap;
+    const diff = (m.px - pos.midPxSnap) * pos.size;
+    return pos.uPnlSnap + (pos.side === 'long' ? diff : -diff);
+  }
+  if (!m || !m.px) return 0;
   const diff = (m.px - pos.entry) * pos.size;
   return pos.side === 'long' ? diff : -diff;
 }
 function posEquity(pos) {
-  return Math.max(0, pos.margin + posPnl(pos));
+  const baseMargin = pos.allocatedMargin != null ? pos.allocatedMargin : pos.margin;
+  return Math.max(0, baseMargin + posPnl(pos));
+}
+function posRoe(pos) {
+  const pnl = posPnl(pos);
+  if (pos.roeSnap != null && pos.uPnlSnap != null) {
+    const denom = Math.max(0.01, pos.margin || ((pos.size * pos.entry) / Math.max(1, pos.lev)));
+    return pos.roeSnap + ((pnl - pos.uPnlSnap) / denom) * 100;
+  }
+  return (pnl / Math.max(0.01, pos.margin)) * 100;
 }
 function posLiq(pos) {
   if (pos.liqPx && pos.liqPx > 0) return pos.liqPx;
@@ -249,17 +270,28 @@ function posBufferPct(pos) {
 function accountTotals() {
   let marginLocked = 0;
   let uPnl = 0;
+  let uPnlDelta = 0;
+  let positionsValue = 0;
   for (const p of state.positions) {
+    const pnl = posPnl(p);
     marginLocked += p.margin;
-    uPnl += posPnl(p);
+    uPnl += pnl;
+    uPnlDelta += pnl - (p.uPnlSnap ?? pnl);
+    positionsValue += posEquity(p);
   }
   let ordersLocked = 0;
   for (const o of state.openOrders) ordersLocked += o.margin;
-  const liveAcctVal = (state.nativeAccountVal + state.xyzAccountVal);
+
+  const unified = state.wallet.abstraction === 'unifiedAccount' || state.wallet.abstraction === 'portfolioMargin';
+  const clearinghouseAcctVal = state.nativeAccountVal + state.xyzAccountVal;
+  const availExtra = unified ? state.spotUsdc : 0;
+  const hasClearinghouseVal = clearinghouseAcctVal > 0 || state.positions.length === 0;
   const perpsTotal = state.wallet.address
-    ? Math.max(liveAcctVal, state.perpsCash + marginLocked + ordersLocked + uPnl)
+    ? Math.max(0, hasClearinghouseVal
+        ? clearinghouseAcctVal + availExtra + uPnlDelta
+        : positionsValue + state.perpsCash + availExtra)
     : 0;
-  return { marginLocked, ordersLocked, uPnl, perpsTotal };
+  return { marginLocked, ordersLocked, uPnl, positionsValue, perpsTotal };
 }
 
 function availableForDex(dex) {
@@ -556,7 +588,7 @@ function patchLivePricesInDOM(touchedActive) {
       const pn = document.getElementById('pos-card-pnl');
       const roeEl = document.getElementById('pos-card-roe');
       const pnl = posPnl(pos);
-      const roe = (pnl / Math.max(0.01, pos.margin)) * 100;
+      const roe = posRoe(pos);
       if (hp) hp.textContent = '$' + fmtPx(m.px);
       if (eq) eq.textContent = fmtUsd(posEquity(pos));
       if (pn) {
@@ -897,14 +929,30 @@ async function refreshUserState() {
       if (!p) continue;
       const szi = parseFloat(p.szi || 0);
       if (Math.abs(szi) === 0) continue;
-      const m = getMarket(p.coin);
+      const foundM = MARKET_BY_COIN.get(p.coin) || MARKET_BY_SYM.get(p.coin) || null;
+      const fallbackSym = p.coin.includes(':') ? p.coin.split(':')[1] : p.coin;
+      const m = foundM || getMarket(p.coin);
+      const sym = foundM ? foundM.sym : fallbackSym;
+      const dex = foundM ? foundM.dex : (p.coin.includes(':') ? p.coin.split(':')[0] : '');
       const side = szi > 0 ? 'long' : 'short';
       const size = Math.abs(szi);
-      const entry = parseFloat(p.entryPx || m.px);
-      const margin = parseFloat(p.marginUsed || 0);
+      const posValSnap = parseFloat(p.positionValue || 0);
+      const markPxSnap = (size > 0 && posValSnap > 0) ? (posValSnap / size) : ((foundM && (foundM.markPx || foundM.px)) || 0);
+      const entry = parseFloat(p.entryPx || markPxSnap || m.px);
+      const marginUsedSnap = parseFloat(p.marginUsed || 0);
+      const uPnlSnap = parseFloat(p.unrealizedPnl || 0);
+      const roeSnap = p.returnOnEquity != null ? parseFloat(p.returnOnEquity) * 100 : null;
       const liqPx = p.liquidationPx ? parseFloat(p.liquidationPx) : null;
-      const levVal = p.leverage?.value || Math.max(1, Math.round((size * entry) / Math.max(0.01, margin)));
       const levType = p.leverage?.type || 'cross';
+      const levVal = p.leverage?.value || Math.max(1, Math.round((size * entry) / Math.max(0.01, marginUsedSnap)));
+
+      // Isolated p.marginUsed already equals allocatedMargin + unrealizedPnl; subtract uPnlSnap
+      // so pos.margin + posPnl(pos) counts unrealized PnL once. Cross entry margin is (size * entry) / lev.
+      const allocatedMargin = levType === 'isolated'
+        ? (marginUsedSnap - uPnlSnap)
+        : ((size * entry) / Math.max(1, levVal));
+      const margin = Math.max(0, allocatedMargin);
+      const midPxSnap = (foundM && foundM.px) ? foundM.px : markPxSnap;
 
       // Match active TP / SL triggers closing this position
       const closeSideChar = side === 'long' ? 'A' : 'B';
@@ -915,16 +963,21 @@ async function refreshUserState() {
       parsedPos.push({
         id: `pos-${p.coin}`,
         coin: p.coin,
-        sym: m.sym,
-        dex: m.dex,
+        sym,
+        dex,
         side,
         margin,
+        allocatedMargin,
+        marginUsedSnap,
         size,
         entry,
         lev: levVal,
         levType,
         liqPx,
-        uPnlSnap: parseFloat(p.unrealizedPnl || 0),
+        uPnlSnap,
+        posValSnap,
+        roeSnap,
+        midPxSnap,
         tp: tpTrig ? tpTrig.triggerPx : null,
         sl: slTrig ? slTrig.triggerPx : null,
         tpOid: tpTrig ? tpTrig.oid : null,
@@ -1546,7 +1599,7 @@ function renderPerpsPage() {
         <button style="font-weight:600;display:inline-flex;align-items:center;gap:6px" onclick="openAvailFundsModal()">
           Available funds <span style="width:14px;height:14px;color:var(--text-dim);display:inline-flex">${ICONS.info}</span>
         </button>
-        <span class="num">${fmtUsd(state.perpsCash + (state.wallet.abstraction === 'unifiedAccount' ? state.spotUsdc : 0))}</span>
+        <span class="num">${fmtUsd(state.perpsCash + ((state.wallet.abstraction === 'unifiedAccount' || state.wallet.abstraction === 'portfolioMargin') ? state.spotUsdc : 0))}</span>
       </div>
       ${connected ? `
         <div class="avail-btns">
@@ -1908,7 +1961,7 @@ function renderPositionDetail() {
 
   const m = getMarket(pos.sym);
   const pnl = posPnl(pos);
-  const roe = (pnl / Math.max(0.01, pos.margin)) * 100;
+  const roe = posRoe(pos);
   const eq = posEquity(pos);
   const levSize = posNotional(pos);
   const liq = posLiq(pos);
@@ -2136,7 +2189,7 @@ function renderMoverOverlay() {
     const maxAvail = mv.kind === 'deposit' ? (useSpot ? state.spotUsdc : state.arbUsdc)
       : mv.kind === 'withdraw' ? state.nativeWithdrawable
       : mv.kind === 'addMargin' ? availableForDex(pos?.dex || '')
-      : pos ? Math.max(0, pos.margin - 1) : 0;
+      : pos ? Math.max(0, Math.min(pos.margin, posEquity(pos)) - 1) : 0;
 
     const minReq = (mv.kind === 'deposit' && !useSpot) ? 5 : mv.kind === 'withdraw' ? 2 : 0.01;
     const underMin = amtNum > 0 && amtNum < minReq;
@@ -2244,18 +2297,24 @@ function renderMoverOverlay() {
   return `
     <div class="trade-top">
       <button class="circle-btn" onclick="closeMover()">${ICONS.close}</button>
-      <div>
-        <div style="font-size:16px;font-weight:600;display:flex;align-items:center;gap:6px">
+      <div style="min-width:0">
+        <div style="font-size:16px;font-weight:600;display:flex;align-items:center;gap:5px;white-space:nowrap">
           ${mv.side === 'long' ? 'Long' : 'Short'}
           ${coinBadgeHTML(m, 18)}
-          ${m.sym}
+          <span>${m.sym}</span>
         </div>
-        <div class="sec num" style="font-size:13px;margin-top:1px" id="mover-hdr-px">Price $${fmtPx(m.px)}</div>
+        <div class="sec num" style="font-size:12.5px;margin-top:1px;white-space:nowrap" id="mover-hdr-px">Price $${fmtPx(m.px)}</div>
       </div>
-      <button class="order-type-pill" onclick="openOrderTypeModal()">
-        ${orderTypeLabels[mv.orderType] || 'Market'}
-        <span style="width:15px;height:15px;display:inline-flex">${ICONS.chevDown}</span>
-      </button>
+      <div class="trade-top-pills">
+        <button class="order-type-pill" onclick="openMarginModeModal()">
+          ${(mv.marginMode || 'isolated') === 'cross' ? 'Cross' : 'Isolated'}
+          <span style="width:14px;height:14px;display:inline-flex">${ICONS.chevDown}</span>
+        </button>
+        <button class="order-type-pill" onclick="openOrderTypeModal()">
+          ${orderTypeLabels[mv.orderType] || 'Market'}
+          <span style="width:14px;height:14px;display:inline-flex">${ICONS.chevDown}</span>
+        </button>
+      </div>
     </div>
 
     <div class="amount-stage">
@@ -2490,7 +2549,7 @@ function renderModalSheet() {
           <div style="height:1px;background:var(--line)"></div>
           <div style="height:50px;display:flex;align-items:center;justify-content:space-between;font-size:16px">
             <span class="sec">In open positions</span>
-            <span class="num">${fmtUsd(tot.marginLocked + tot.uPnl)}</span>
+            <span class="num">${fmtUsd(tot.positionsValue)}</span>
           </div>
         </div>
         <button class="cta-white" onclick="closeModal()">Done</button>
@@ -2521,6 +2580,41 @@ function renderModalSheet() {
             <button class="param-pill" onclick="setMoverPct(${p}, ${avail});closeModal()">${p}%</button>
           `).join('')}
         </div>
+      </div>
+    `;
+  }
+
+  if (md.kind === 'marginMode') {
+    const m = getMarket(state.mover?.sym || state.activeSym);
+    const existing = state.positions.find(p => p.coin === m.coin);
+    const cur = state.mover ? (state.mover.marginMode || 'isolated') : 'isolated';
+    const opts = [
+      ['isolated', 'Isolated', 'Margin is capped to the amount allocated to this position. You can only lose what you put in.'],
+      ['cross', 'Cross', m.onlyIsolated
+        ? `${m.sym} only supports Isolated margin on Hyperliquid L1.`
+        : 'Shares available Perps balance across cross positions to help prevent liquidation.'],
+    ];
+    return `
+      <div class="sheet-header-blur" style="text-align:center">
+        <div class="grabber"></div>
+        <div style="font-size:16px;font-weight:600;margin-top:10px">Margin Mode</div>
+        <div class="sec" style="font-size:12px;margin-top:2px">${existing ? `Locked to ${existing.levType} while ${m.sym} position is open` : `Choose margin mode for ${m.sym}`}</div>
+      </div>
+      <div style="padding:10px 24px 22px">
+        ${opts.map(([id, t, desc]) => {
+          const disabled = (id === 'cross' && m.onlyIsolated) || (existing && existing.levType !== id);
+          return `
+            <button class="order-type-card ${cur === id ? 'selected' : ''}" style="${disabled ? 'opacity:0.45;cursor:not-allowed' : ''}" onclick="${disabled ? `showToast('${m.onlyIsolated ? `${m.sym} is isolated-only` : `Close existing ${m.sym} position first to switch margin mode`}')` : `selectMarginMode('${id}')`}">
+              <div style="padding-right:10px">
+                <div style="font-size:16px;font-weight:600;display:flex;align-items:center;gap:6px">
+                  ${t} <span style="width:14px;height:14px;color:var(--text-dim);display:inline-flex">${ICONS.info}</span>
+                </div>
+                <div class="sec" style="font-size:14px;margin-top:4px;line-height:19px">${desc}</div>
+              </div>
+              ${cur === id ? `<span style="width:20px;height:20px;flex:none">${ICONS.check}</span>` : ''}
+            </button>
+          `;
+        }).join('')}
       </div>
     `;
   }
@@ -4133,6 +4227,7 @@ window.openTradeMover = (side, symOpt) => {
     side,
     raw: '',
     lev: existing ? existing.lev : Math.min(20, m.maxLev),
+    marginMode: existing ? (existing.levType === 'cross' ? 'cross' : 'isolated') : 'isolated',
     orderType: 'market',
     limitPx: null,
     tp: null,
@@ -4313,9 +4408,11 @@ async function executeMoverSubmit() {
     const szStr = HL.formatSize(rawSz, m.szDecimals);
     if (parseFloat(szStr) <= 0) throw new Error(`Order size too small for ${m.sym} lot decimals (${m.szDecimals})`);
 
-    // Sync leverage on Hyperliquid L1
+    // Sync leverage & Isolated/Cross margin mode on Hyperliquid L1 (defaults to Isolated)
     const existingPos = state.positions.find(p => p.coin === m.coin);
-    const wantCross = existingPos ? existingPos.levType !== 'isolated' : !m.onlyIsolated;
+    const wantCross = existingPos
+      ? existingPos.levType === 'cross'
+      : (!m.onlyIsolated && mv.marginMode === 'cross');
     await agentEx.updateLeverage({
       asset: m.assetId,
       isCross: wantCross,
@@ -4418,8 +4515,18 @@ window.openFeesModal = sym => { state.modal = { kind: 'fees', sym }; renderModal
 window.openAvailFundsModal = () => { state.modal = { kind: 'availFunds' }; renderModalOnly(); };
 window.openHistoryDetail = itemId => { state.modal = { kind: 'historyDetail', itemId }; renderModalOnly(); };
 window.openPaymentModal = () => { state.modal = { kind: 'payment' }; renderModalOnly(); };
+window.openMarginModeModal = () => { state.modal = { kind: 'marginMode' }; renderModalOnly(); };
 window.openOrderTypeModal = () => { state.modal = { kind: 'orderType' }; renderModalOnly(); };
 window.openEduModal = () => { state.modal = { kind: 'edu' }; renderModalOnly(); };
+
+window.selectMarginMode = mode => {
+  if (state.mover) {
+    state.mover.marginMode = mode;
+    state.modal = null;
+    renderModalOnly();
+    renderMoverOnly();
+  }
+};
 
 window.selectOrderType = ot => {
   if (state.mover) {
@@ -4709,7 +4816,7 @@ window.confirmClosePosition = async (posId, pct) => {
     const pxStr = HL.formatPrice(closeIsBuy ? m.px * 1.04 : m.px * 0.96, m.szDecimals, 'perp');
 
     const estNetPnl = posPnl(pos) * ratio;
-    const estReturned = Math.max(0, pos.margin * ratio + estNetPnl);
+    const estReturned = Math.max(0, posEquity(pos) * ratio);
 
     const res = await agentEx.order({
       orders: [{
