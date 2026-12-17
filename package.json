@@ -1,0 +1,20 @@
+{
+  "name": "feeless",
+  "version": "1.0.0",
+  "description": "Mobile-first static Hyperliquid L1 & HIP-3 perpetuals web client with 0.0000% builder fees.",
+  "main": "app.js",
+  "scripts": {
+    "build": "esbuild src/hl-sdk.js --bundle --format=iife --platform=browser --target=es2022 --minify --outfile=hl-bundle.js",
+    "serve": "python3 -m http.server 5173"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@nktkas/hyperliquid": "^0.33.3",
+    "viem": "^2.58.14"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
